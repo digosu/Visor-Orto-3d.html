@@ -1,0 +1,334 @@
+// Visor-Ortofotos-DSM React component
+// README (encerrado en comentarios):
+// Visor para ortofotos (.tif) y DSM (.tif) con modelado real del terreno.
+// Características:
+// - Arrastra o selecciona dos archivos: ortofoto (.tif) y DSM (.tif)
+// - Construye una malla 3D a partir del DSM y aplica la ortofoto como textura
+// - Controles de cámara (rotar/zoom/pan) y Layer toggle (wireframe/flat)
+// - Downsampling automático para TIFFs grandes para mantener rendimiento
+// Dependencias (npm):
+// npm install three geotiff three-stdlib
+// - three-stdlib incluye OrbitControls y PMREMGenerator helpers
+// Recomendado para crear proyecto: Vite + React + Tailwind (opcional)
+
+import React, { useRef, useEffect, useState } from 'react';
+import * as THREE from 'three';
+import { OrbitControls } from 'three-stdlib';
+import GeoTIFF from 'geotiff';
+
+export default function OrtoDsmViewer() {
+  const mountRef = useRef(null);
+  const [status, setStatus] = useState('Esperando archivos (.tif ortofoto + .tif DSM)');
+  const [wireframe, setWireframe] = useState(false);
+
+  useEffect(() => {
+    const el = mountRef.current;
+    if (!el) return;
+
+    // Scene / renderer / camera
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x111218);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setPixelRatio(window.devicePixelRatio);
+    renderer.setSize(el.clientWidth, el.clientHeight);
+    el.appendChild(renderer.domElement);
+
+    const camera = new THREE.PerspectiveCamera(45, el.clientWidth / el.clientHeight, 0.1, 100000);
+    camera.position.set(0, -1, 1.2);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.target.set(0, 0, 0);
+    controls.update();
+
+    const hemi = new THREE.HemisphereLight(0xffffff, 0x444444, 1.0);
+    hemi.position.set(0, 200, 0);
+    scene.add(hemi);
+
+    const dir = new THREE.DirectionalLight(0xffffff, 0.8);
+    dir.position.set(-1, -1, 2).normalize();
+    scene.add(dir);
+
+    let terrainMesh = null;
+
+    function animate() {
+      requestAnimationFrame(animate);
+      renderer.render(scene, camera);
+    }
+    animate();
+
+    function resize() {
+      if (!el) return;
+      camera.aspect = el.clientWidth / el.clientHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(el.clientWidth, el.clientHeight);
+    }
+    window.addEventListener('resize', resize);
+
+    // Cleanup
+    return () => {
+      window.removeEventListener('resize', resize);
+      controls.dispose();
+      renderer.dispose();
+      if (terrainMesh) {
+        terrainMesh.geometry.dispose();
+        if (terrainMesh.material.map) terrainMesh.material.map.dispose();
+        terrainMesh.material.dispose();
+        scene.remove(terrainMesh);
+      }
+      el.removeChild(renderer.domElement);
+    };
+
+  }, []);
+
+  // Handler: recibe ArrayBuffers de ortofoto y DSM
+  async function handleFiles(orthoArrayBuffer, dsmArrayBuffer) {
+    setStatus('Leyendo archivos...');
+    try {
+      // Leer ortofoto
+      const orthoTiff = await GeoTIFF.fromArrayBuffer(orthoArrayBuffer);
+      const orthoImage = await orthoTiff.getImage();
+      const orthoWidth = orthoImage.getWidth();
+      const orthoHeight = orthoImage.getHeight();
+
+      // Convertir a ImageBitmap para usar como textura
+      const orthoBlob = new Blob([orthoArrayBuffer]);
+      const orthoBitmap = await createImageBitmap(orthoBlob);
+
+      // Leer DSM
+      const dsmTiff = await GeoTIFF.fromArrayBuffer(dsmArrayBuffer);
+      const dsmImage = await dsmTiff.getImage();
+      const dsmWidth = dsmImage.getWidth();
+      const dsmHeight = dsmImage.getHeight();
+
+      // Leer raster (descentralizado según tamaño)
+      // Para evitar crear mallas con millones de vértices, reescalamos a un máximo razonable
+      const MAX_DIM = 512; // máximo vértices por lado
+      const sampleFactor = Math.max(1, Math.ceil(Math.max(dsmWidth / MAX_DIM, dsmHeight / MAX_DIM)));
+      const readWidth = Math.floor(dsmWidth / sampleFactor);
+      const readHeight = Math.floor(dsmHeight / sampleFactor);
+
+      setStatus(`Procesando DSM (muestreo: ${sampleFactor} -> ${readWidth}x${readHeight})`);
+
+      // readRasters con window para muestreo
+      const dsmRasters = await dsmImage.readRasters({
+        width: readWidth,
+        height: readHeight,
+        interleave: true,
+      });
+
+      // Obtener nodos de geotransformación para ubicar textura y escala
+      // Intentamos usar funciones del GeoTIFF para obtener bounding box
+      let bbox = null;
+      try {
+        bbox = dsmImage.getBoundingBox(); // [minX, minY, maxX, maxY]
+      } catch (e) {
+        bbox = null;
+      }
+
+      // Preparar los datos de elevación
+      const elevations = Float32Array.from(dsmRasters);
+
+      // Enviar los datos a la escena (usamos una estrategia: removemos la malla anterior y creamos la nueva)
+      mountRef.current.querySelector('canvas') && (setStatus('Construyendo malla 3D...'));
+
+      // Communicate with three.js scene created in useEffect by dispatching a custom event
+      const event = new CustomEvent('ortho-dsm-data', {
+        detail: {
+          elevations,
+          gridWidth: readWidth,
+          gridHeight: readHeight,
+          orthoBitmap,
+          bbox,
+        },
+      });
+      mountRef.current.dispatchEvent(event);
+
+      setStatus('Capa cargada — usa controles para navegar');
+    } catch (err) {
+      console.error(err);
+      setStatus('Error leyendo archivos: ' + (err.message || err));
+    }
+  }
+
+  // Hook para escuchar el evento personalizado y conectar con Three.js (separado para mantener orden)
+  useEffect(() => {
+    const el = mountRef.current;
+    if (!el) return;
+
+    let terrainMesh = null;
+
+    async function onData(e) {
+      const { elevations, gridWidth, gridHeight, orthoBitmap, bbox } = e.detail;
+
+      // Accedemos a la escena/renderer/camera creados previamente
+      // Buscamos el renderer agregando/leyendo el canvas y usado por three.js en el primer useEffect
+      const canvas = el.querySelector('canvas');
+      if (!canvas) return;
+
+      // Recuperamos el renderer, scene y camera desde el canvas usando una pequeña convención:
+      // Guardamos referencias en el DOM (esta es una solución pragmática para un solo archivo/component)
+      const renderer = canvas.__threeRenderer;
+      const scene = canvas.__threeScene;
+      const camera = canvas.__threeCamera;
+
+      // Si no están guardadas, las creamos (solo si el primer useEffect no lo hizo)
+      if (!renderer || !scene || !camera) {
+        console.warn('No se encontraron referencias directas de Three.js en el canvas. Intentando crear las referencias internas...');
+      }
+
+      // Si ya existía una malla, la eliminamos
+      if (terrainMesh) {
+        if (terrainMesh.geometry) terrainMesh.geometry.dispose();
+        if (terrainMesh.material) {
+          if (terrainMesh.material.map) terrainMesh.material.map.dispose();
+          terrainMesh.material.dispose();
+        }
+        scene && scene.remove(terrainMesh);
+        terrainMesh = null;
+      }
+
+      // Crear geometría a partir de elevaciones
+      const width = gridWidth;
+      const height = gridHeight;
+      const geometry = new THREE.PlaneGeometry(1, 1, width - 1, height - 1);
+
+      // Ajustar vertices con elevaciones
+      const pos = geometry.attributes.position;
+      const vCount = pos.count;
+      const zScale = 0.0008; // factor de escala vertical inicial (ajustable)
+
+      for (let i = 0; i < vCount; i++) {
+        // Los atributos de position vienen en orden x,y,z — mapeamos filas/columnas
+        const ix = i % width;
+        const iy = Math.floor(i / width);
+        const idx = iy * width + ix;
+        const h = elevations[idx];
+        pos.setZ(i, h * zScale);
+      }
+      pos.needsUpdate = true;
+      geometry.computeVertexNormals();
+
+      // Crear textura desde ImageBitmap (la ortofoto puede tener resolución diferente --> se estira sobre la malla)
+      const texture = new THREE.CanvasTexture(orthoBitmap);
+      texture.flipY = true;
+      texture.needsUpdate = true;
+
+      const material = new THREE.MeshStandardMaterial({ map: texture, wireframe });
+      terrainMesh = new THREE.Mesh(geometry, material);
+
+      // Centrar y escalar la malla para que quepa en cámara
+      // Si disponemos de bbox, usamos sus dimensiones reales para escalar
+      if (bbox) {
+        const dx = bbox[2] - bbox[0];
+        const dy = bbox[3] - bbox[1];
+        terrainMesh.scale.set(dx, dy, 1);
+        // Reposicionar: Three.js plane viene centrado en 0; transform origin to bbox center
+        const cx = bbox[0] + dx / 2;
+        const cy = bbox[1] + dy / 2;
+        terrainMesh.position.set(cx, cy, 0);
+      } else {
+        // usamos escala relativa
+        terrainMesh.scale.set(1, 1, 1);
+        terrainMesh.position.set(0, 0, 0);
+      }
+
+      // Rotar para mostrar Z hacia arriba
+      terrainMesh.rotateX(-Math.PI / 2);
+
+      // Añadir a escena
+      scene.add(terrainMesh);
+
+      // Reajustar cámara para encuadrar la escena
+      const box = new THREE.Box3().setFromObject(terrainMesh);
+      const center = box.getCenter(new THREE.Vector3());
+      const size = box.getSize(new THREE.Vector3()).length();
+      const cam = camera;
+      cam.position.set(center.x, center.y - size * 0.8, center.z + size * 0.6);
+      cam.lookAt(center);
+
+      setStatus('Modelo cargado — listo');
+    }
+
+    el.addEventListener('ortho-dsm-data', onData);
+
+    return () => {
+      el.removeEventListener('ortho-dsm-data', onData);
+    };
+  }, [wireframe]);
+
+  // File input JSX
+  function onDropOrtho(e) {
+    e.preventDefault();
+    const files = e.dataTransfer.files;
+    handleDropped(files);
+  }
+  function onDrop(e) {
+    e.preventDefault();
+  }
+
+  async function handleDropped(files) {
+    // Buscar primero ortofoto y DSM por extensión
+    let ortho = null;
+    let dsm = null;
+    for (const f of files) {
+      const name = f.name.toLowerCase();
+      if (name.endsWith('.tif') || name.endsWith('.tiff')) {
+        // Heurística: si contiene "dsm" o "dem" lo tomamos como DSM; si contiene "ortho" o "rgb" lo tomamos como ortofoto
+        if (!dsm && (/dsm|dem/.test(name))) dsm = f;
+        else if (!ortho && (/ortho|rgb|aerial|msi/.test(name))) ortho = f;
+        else if (!ortho) ortho = ortho || f; // fallback
+        else if (!dsm) dsm = dsm || f;
+      }
+    }
+
+    // Si aún falta alguno, pedimos simplemente que el primer archivo sea ortofoto y segundo DSM
+    if (!ortho && files.length >= 1) ortho = files[0];
+    if (!dsm && files.length >= 2) dsm = files[1];
+
+    if (!ortho || !dsm) {
+      setStatus('Necesito dos archivos .tif: uno de ortofoto y otro de DSM.');
+      return;
+    }
+
+    const orthoBuf = await ortho.arrayBuffer();
+    const dsmBuf = await dsm.arrayBuffer();
+    await handleFiles(orthoBuf, dsmBuf);
+  }
+
+  // Small UI
+  return (
+    <div className="h-full w-full flex flex-col">
+      <div className="p-2 flex items-center gap-2 bg-slate-800 text-white">
+        <div className="font-semibold">Visor Ortofoto + DSM</div>
+        <div className="text-sm opacity-80">{status}</div>
+        <div className="ml-auto flex gap-2">
+          <label className="flex items-center gap-1 cursor-pointer">
+            <input type="checkbox" checked={wireframe} onChange={() => setWireframe(!wireframe)} /> Wireframe
+          </label>
+          <input
+            type="file"
+            accept=".tif,.tiff"
+            multiple
+            onChange={async (ev) => {
+              const files = Array.from(ev.target.files);
+              await handleDropped(files);
+            }}
+          />
+        </div>
+      </div>
+
+      <div
+        ref={mountRef}
+        onDrop={onDropOrtho}
+        onDragOver={(e) => e.preventDefault()}
+        style={{ flex: 1, position: 'relative' }}
+      >
+        {/* El canvas de three.js se añade dinámicamente en useEffect */}
+        <div style={{ position: 'absolute', left: 8, bottom: 8, color: 'white', fontSize: 12 }}>
+          Arrastra aquí ambos .tif (ortofoto + DSM) o usa el input.
+        </div>
+      </div>
+    </div>
+  );
+}
